@@ -21,6 +21,7 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.projectile.AbstractArrow;
+import net.minecraft.world.entity.projectile.ProjectileUtil;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
@@ -28,6 +29,7 @@ import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.EntityHitResult;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.VoxelShape;
 import org.jetbrains.annotations.NotNull;
 import org.xiyu.spartanweaponryunofficial.init.ModCriteriaTriggers;
 import org.xiyu.spartanweaponryunofficial.init.ModEnchantments;
@@ -64,11 +66,8 @@ public class BoomerangEntity extends ThrowingWeaponEntity {
 
     protected final Set<Integer> hitEntities = new HashSet<>();
 
-    protected static final int MAX_BOUNCED_BURST = 8;
-    protected int bouncedBurst = 0;
-
-    protected static final int STUCK_IN_BLOCK_TICKS = 10;
-    protected int stuckInBlockTicks = 0;
+    protected static final int MAX_BLOCK_BOUNCES = 6;
+    protected int bounceCount = 0;
 
     protected static final Predicate<Entity> ITEMS_AND_XP =
             EntitySelector.NO_SPECTATORS.and(
@@ -108,7 +107,10 @@ public class BoomerangEntity extends ThrowingWeaponEntity {
         if (DATA_BOOMERANG_RETURNING.equals(key)) {
             boolean returning = this.getEntityData().get(DATA_BOOMERANG_RETURNING);
             this.isReturning = returning;
-            if (!returning) {
+            this.setNoPhysics(returning);
+            if (returning) {
+                this.inGround = false;
+            } else {
                 this.returnPos = null;
                 this.playedReturnSound = false;
             }
@@ -139,6 +141,8 @@ public class BoomerangEntity extends ThrowingWeaponEntity {
         if (this.level().isClientSide) return;
         this.isReturning = returning;
         this.getEntityData().set(DATA_BOOMERANG_RETURNING, returning);
+        this.setNoPhysics(returning);
+        if (returning) this.inGround = false;
     }
 
     private void clearBoomerangReturnState() {
@@ -151,6 +155,7 @@ public class BoomerangEntity extends ThrowingWeaponEntity {
     public void tick() {
         Level level = this.level();
         Entity owner = this.getOwner();
+        Vec3 startPos = this.position();
 
         if (!level.isClientSide && this.tickCount > 200) {
             if (this.pickup == AbstractArrow.Pickup.ALLOWED) this.dropAsItem();
@@ -168,18 +173,37 @@ public class BoomerangEntity extends ThrowingWeaponEntity {
 
         super.tick();
 
-        if (this.bouncedBurst > 0) --this.bouncedBurst;
-
-        if (!level.isClientSide && this.isInsideSolidBlock(level)) {
-            if (++this.stuckInBlockTicks >= STUCK_IN_BLOCK_TICKS) {
-                this.dropAsItem();
-                this.discard();
-                return;
+        if (!level.isClientSide
+                && this.isBoomerangReturning()
+                && this.isNoPhysics()
+                && !this.isRemoved()) {
+            EntityHitResult hitResult =
+                    ProjectileUtil.getEntityHitResult(
+                            level,
+                            this,
+                            startPos,
+                            this.position(),
+                            this.getBoundingBox()
+                                    .expandTowards(startPos.subtract(this.position()))
+                                    .inflate(1.0d),
+                            this::canHitEntity);
+            if (hitResult != null) {
+                this.hitTargetOrDeflectSelf(hitResult);
+                if (this.isRemoved()) return;
             }
-        } else this.stuckInBlockTicks = 0;
+        }
+
+        if (!level.isClientSide
+                && owner != null
+                && !owner.isSpectator()
+                && !this.isBoomerangReturning()
+                && this.isInsideSolidBlock(level)) {
+            this.setNoGravity(true);
+            this.setBoomerangReturning(true);
+        }
 
         // Do nothing more if the Boomerang is in the ground
-        if (this.inGround) {
+        if (this.inGround && !this.isBoomerangReturning()) {
             if (!level.isClientSide) this.clearBoomerangReturnState();
             this.setDeltaMovement(Vec3.ZERO);
             this.setNoPhysics(false);
@@ -297,11 +321,18 @@ public class BoomerangEntity extends ThrowingWeaponEntity {
     }
 
     private boolean isInsideSolidBlock(Level level) {
-        BlockPos pos =
-                BlockPos.containing(
-                        this.getX(), this.getY() + this.getBbHeight() * 0.5d, this.getZ());
-        BlockState state = level.getBlockState(pos);
-        return state.isSuffocating(level, pos);
+        Vec3 pos = this.position();
+        BlockPos blockPos = this.blockPosition();
+        BlockState state = level.getBlockState(blockPos);
+        if (state.isAir()) return false;
+
+        VoxelShape shape = state.getCollisionShape(level, blockPos);
+        if (shape.isEmpty()) return false;
+
+        for (AABB box : shape.toAabbs()) {
+            if (box.move(blockPos).contains(pos)) return true;
+        }
+        return false;
     }
 
     @Override
@@ -317,49 +348,45 @@ public class BoomerangEntity extends ThrowingWeaponEntity {
         // plates... (unless they are not moving in flight in front of it)
         if (this.isNoGravity()) {
             Level level = this.level();
-            // Once the Boomerang hits any surface, it should return to the player.
 
             BlockPos blockPos = hitResult.getBlockPos();
             BlockState blockState = level.getBlockState(blockPos);
 
-            // Attempt to make the boomerang bounce off a block face
-            // To do this, calculate a reflection vector from the block that was hit.
-            // Firstly, the face that was hit for this is needed, and from that, it's normalized
-            // direction vector,
-            // as well as the current motion vector
             Vec3i faceNormali = hitResult.getDirection().getNormal();
-            Vec3 faceNormalVec =
-                    new Vec3(faceNormali.getX(), faceNormali.getY(), faceNormali.getZ());
-            Vec3 motionVec = this.getDeltaMovement();
-            // This should be normalized already, but just to ensure that it is, normalize it
-            // anyway.
-            faceNormalVec.normalize();
+            Vec3 faceNormal =
+                    new Vec3(faceNormali.getX(), faceNormali.getY(), faceNormali.getZ())
+                            .normalize();
+            Vec3 motion = this.getDeltaMovement();
 
-            // Formula -> reflect = normal x (2 x motion . normal) - motion
-            // This results in a reflection vector that is going into the surface, so negation is
-            // required. That is done below.
-            Vec3 reflectVec =
-                    faceNormalVec.scale(2 * motionVec.dot(faceNormalVec)).subtract(motionVec);
+            Vec3 reflect =
+                    motion.subtract(faceNormal.scale(2.0d * motion.dot(faceNormal))).scale(0.75d);
 
-            // Apply this reflection motion, but not without negating and dampening the vector first
-            this.setDeltaMovement(reflectVec.scale(-0.75d));
+            double outward = reflect.dot(faceNormal);
+            if (outward < 0.05d) {
+                reflect = reflect.add(faceNormal.scale(0.05d - outward));
+            }
+            this.setDeltaMovement(reflect);
             this.hasBounced = true;
 
-            this.bouncedBurst += 2;
-            if (this.bouncedBurst >= MAX_BOUNCED_BURST) {
-                if (!level.isClientSide) {
-                    this.dropAsItem();
-                    this.discard();
-                }
-                return;
-            }
+            double offset = Math.max(this.getBbWidth() * 0.5d, 0.05d) + 0.01d;
+            Vec3 hitPos = hitResult.getLocation();
+            this.setPos(
+                    hitPos.x + faceNormal.x * offset,
+                    hitPos.y + faceNormal.y * offset,
+                    hitPos.z + faceNormal.z * offset);
 
             this.playSound(
                     this.getBounceSound(), 1.0f, 2.2f / this.random.nextFloat() * 0.2f + 0.9f);
 
             // Do Block collision logic with projectiles (e.g. Set the projectile on fire, etc.)
             if (!blockState.isAir()) blockState.onProjectileHit(level, blockState, hitResult, this);
-        } else super.onHitBlock(hitResult);
+
+            if (++this.bounceCount >= MAX_BLOCK_BOUNCES) {
+                if (!level.isClientSide) this.setBoomerangReturning(true);
+            }
+        } else {
+            super.onHitBlock(hitResult);
+        }
     }
 
     @Override
