@@ -298,7 +298,7 @@ public class BoomerangEntity extends ThrowingWeaponEntity {
             }
 
             // Play the sound every 5 ticks
-            if (this.ticksUntilSound <= 0 && !this.isNoPhysics()) {
+            if (this.ticksUntilSound <= 0) {
                 this.ticksUntilSound = this.TICKS_PER_SOUND;
                 if (!level.isClientSide)
                     level.playSound(
